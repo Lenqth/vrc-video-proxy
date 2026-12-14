@@ -35,6 +35,9 @@ struct Format {
     filesize: Option<f64>,
     filesize_approx: Option<f64>,
     height: Option<f64>,
+    /// 終端付きの Range でないと 403 になる CDN 用に、事前に調べた正確なサイズ
+    #[serde(skip)]
+    exact_size: Option<u64>,
 }
 
 impl Format {
@@ -49,6 +52,32 @@ impl Format {
             .collect();
         if !pairs.is_empty() {
             self.http_headers.insert("Cookie".into(), pairs.join("; "));
+        }
+    }
+
+    /// bilibili の CDN (akamai ミラー等) は "Range: bytes=0-" や Range 無しを 403 で拒否し、
+    /// 終端付きの Range だけ受け付ける。ffmpeg に -end_offset を渡せるよう、bytes=0-0 で全体サイズを調べる
+    fn probe_exact_size(&mut self, agent: &ureq::Agent, logger: &Logger) {
+        let Some(u) = &self.url else { return };
+        let Some(host) = url::Url::parse(u).ok().and_then(|p| p.host_str().map(str::to_ascii_lowercase)) else { return };
+        if ![".akamaized.net", ".bilivideo.com", ".bilivideo.cn"].iter().any(|s| host.ends_with(s)) {
+            return;
+        }
+        let mut req = agent.get(u).set("Range", "bytes=0-0");
+        for (k, v) in &self.http_headers {
+            req = req.set(k, v);
+        }
+        let started = Instant::now();
+        match req.call() {
+            Ok(resp) => {
+                // "bytes 0-0/12345"
+                self.exact_size = resp.header("content-range").and_then(|c| c.rsplit('/').next()).and_then(|t| t.trim().parse().ok());
+                logger.log(format!("size probe {host}: {:?} in {:.2}s", self.exact_size, started.elapsed().as_secs_f64()));
+                if self.exact_size.is_some() {
+                    self.filesize = self.exact_size.map(|s| s as f64);
+                }
+            }
+            Err(e) => logger.log(format!("size probe {host} failed: {e}")),
         }
     }
 }
@@ -121,7 +150,16 @@ fn run(args: &[String], cfg: &Config, base: &Path, log_dir: &Path, logger: &Logg
         return passthrough(&ctx, args.to_vec());
     }
 
-    let url = args.iter().rev().find(|a| !a.starts_with('-') && a.contains("://")).cloned();
+    let url_pos = args.iter().rposition(|a| !a.starts_with('-') && a.contains("://"));
+    let mut args = args.to_vec();
+    if let Some(i) = url_pos {
+        if let Some(n) = normalize_url(&args[i]) {
+            logger.log(format!("url normalized: {} -> {n}", args[i]));
+            args[i] = n;
+        }
+    }
+    let args = &args[..];
+    let url = url_pos.map(|i| args[i].clone());
     logger.log(format!("target url: {}", url.as_deref().unwrap_or("(not found)")));
 
     let mut base_args: Vec<String> = match cfg.args_mode {
@@ -246,6 +284,10 @@ fn run(args: &[String], cfg: &Config, base: &Path, log_dir: &Path, logger: &Logg
     logger.log(format!("convert: {need} ({reason})"));
 
     if need {
+        if !raw {
+            let agent = server::make_agent(cfg.relay_ipv4);
+            formats.iter_mut().for_each(|f| f.probe_exact_size(&agent, logger));
+        }
         // 映像を変換するときだけエンコーダを選ぶ (GPU 検出は初回のみ数百 ms)
         let (vtrans, vfallback, maxrate) = if formats.iter().all(|f| video_allowed(cfg, f)) {
             (vec![], None, None)
@@ -305,6 +347,23 @@ fn run(args: &[String], cfg: &Config, base: &Path, log_dir: &Path, logger: &Logg
         }
     }
     emit(urls)
+}
+
+/// yt-dlp の抽出器が認識できない形の URL を直す。変更が無ければ None。
+/// - bilibili: "/ja/video/BV..." のような言語付きパスは generic 扱いになり動画が取れないので、言語部分を外す
+fn normalize_url(u: &str) -> Option<String> {
+    let mut url = url::Url::parse(u).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    if host != "bilibili.com" && !host.ends_with(".bilibili.com") {
+        return None;
+    }
+    let segs: Vec<String> = url.path_segments()?.map(str::to_string).collect();
+    let is_lang = |s: &str| (2..=5).contains(&s.len()) && s.chars().all(|c| c.is_ascii_alphabetic() || c == '-') && s.chars().take(2).all(|c| c.is_ascii_lowercase());
+    if segs.len() < 2 || !is_lang(&segs[0]) || !matches!(segs[1].as_str(), "video" | "bangumi" | "festival" | "list" | "medialist") {
+        return None;
+    }
+    url.set_path(&segs[1..].join("/"));
+    Some(url.to_string())
 }
 
 /// 許容コーデック一覧から yt-dlp のフィルタ用正規表現を作る ("^(avc1|h264)")
@@ -435,6 +494,10 @@ fn build_ffmpeg_args(cfg: &Config, formats: &[Format], video_transcode: &[String
                 let h: String = f.http_headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
                 a.push("-headers".into());
                 a.push(h);
+            }
+            if let Some(size) = f.exact_size {
+                a.push("-end_offset".into());
+                a.push(size.to_string());
             }
         }
         a.push("-i".into());

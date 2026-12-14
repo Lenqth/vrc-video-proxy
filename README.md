@@ -11,6 +11,8 @@ A drop-in replacement for VRChat's `Tools/yt-dlp.exe`. It resolves the URLs VRCh
 - **GPU encoding**: when video has to be re-encoded, NVIDIA / AMD / Intel GPUs are detected and used automatically (falls back to CPU on failure)
 - **Seeking**: converted videos are served while downloading, with duration and seeking available
 - **IPv4 relay**: the proxy connects to googlevideo over IPv4 to avoid HTTP 403 on IPv6
+- **HLS relay**: HLS playlists are relayed too; segment URLs are rewritten to short local paths so that long videos with thousands of segments still start playing
+- **bilibili**: language-prefixed URLs (`/ja/video/...`) are normalized, and bilibili CDNs that only accept bounded Range requests are handled
 - **Live streams**: resolved on VRChat's first attempt, avoiding the error flash and extra wait
 - **Cache**: repeated requests for the same URL (e.g. player reloads) are answered instantly
 - **Logs**: arguments received, yt-dlp's stderr, selected formats, conversion decisions and AVPro's requests
