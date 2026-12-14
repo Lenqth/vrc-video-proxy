@@ -4,7 +4,7 @@
 use crate::buffered;
 use crate::log::Logger;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::windows::process::CommandExt;
@@ -60,7 +60,7 @@ pub struct Relay {
     pub retries: u32,
 }
 
-fn make_agent(ipv4: bool) -> ureq::Agent {
+pub fn make_agent(ipv4: bool) -> ureq::Agent {
     let b = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(30))
@@ -148,6 +148,7 @@ pub fn run(job_path: &Path, logger: Logger) -> i32 {
     }
 
     let agent = make_agent(job.relay.as_ref().is_some_and(|r| r.ipv4));
+    let table = Arc::new(Mutex::new(UriTable::default()));
     let job = Arc::new(job);
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
@@ -159,9 +160,10 @@ pub fn run(job_path: &Path, logger: Logger) -> i32 {
         let logger = logger.clone();
         let agent = agent.clone();
         let buf_state = buf_state.clone();
+        let table = table.clone();
         std::thread::spawn(move || {
             let _guard = guard;
-            if let Err(e) = handle(stream, &job, &agent, buf_state.as_deref(), &logger, id) {
+            if let Err(e) = handle(stream, &job, &agent, &table, buf_state.as_deref(), &logger, id) {
                 logger.log(format!("conn#{id} error: {e}"));
             }
         });
@@ -187,7 +189,15 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<String>> {
     Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
 }
 
-fn handle(mut stream: TcpStream, job: &Job, agent: &ureq::Agent, buf: Option<&buffered::BufState>, logger: &Logger, id: usize) -> std::io::Result<()> {
+fn handle(
+    mut stream: TcpStream,
+    job: &Job,
+    agent: &ureq::Agent,
+    table: &Mutex<UriTable>,
+    buf: Option<&buffered::BufState>,
+    logger: &Logger,
+    id: usize,
+) -> std::io::Result<()> {
     let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
     let Some(req) = read_request(&mut stream)? else {
         // 起動確認の接続など
@@ -209,7 +219,8 @@ fn handle(mut stream: TcpStream, job: &Job, agent: &ureq::Agent, buf: Option<&bu
         .find(|l| l.to_ascii_lowercase().starts_with("range:"))
         .map(|l| l[6..].trim().to_string());
     if let Some(relay) = &job.relay {
-        return handle_relay(stream, method, range.as_deref(), relay, agent, logger, id);
+        let path = request_line.split_whitespace().nth(1).unwrap_or("/");
+        return handle_relay(stream, method, path, range.as_deref(), relay, table, agent, logger, id);
     }
     if let Some(st) = buf {
         return buffered::handle(stream, method, range.as_deref(), st, &job.content_type, logger, id);
@@ -303,21 +314,116 @@ fn handle(mut stream: TcpStream, job: &Job, agent: &ureq::Agent, buf: Option<&bu
 
 const RELAY_HEADERS: &[&str] = &["content-type", "content-length", "content-range", "accept-ranges", "last-modified", "etag"];
 
+/// 中継経由の URL のパス部分。プレイリスト内の URI は "/r/<番号>/<ファイル名>" に書き換える
+const RELAY_PREFIX: &str = "/r/";
+
+/// プレイリスト内の URI と番号の対応表。
+/// URL をそのままパスに埋め込むとプレイリストが元より大きくなり、
+/// 長い動画 (数千セグメント, 数 MB) で Media Foundation が再生を始めなくなるため、短い番号で参照させる
+#[derive(Default)]
+pub struct UriTable {
+    urls: Vec<String>,
+    ids: HashMap<String, usize>,
+}
+
+impl UriTable {
+    /// ライブではプレイリストを何度も取り直すので、同じ URL には同じ番号を返す
+    fn id(&mut self, url: String) -> usize {
+        if let Some(&i) = self.ids.get(&url) {
+            return i;
+        }
+        self.urls.push(url.clone());
+        self.ids.insert(url, self.urls.len() - 1);
+        self.urls.len() - 1
+    }
+}
+
+/// リクエストのパスから中継先を決める。"/r/<番号>/..." なら表の URL (無ければ None)、それ以外は元の URL
+fn relay_target(path: &str, relay: &Relay, table: &Mutex<UriTable>) -> Option<String> {
+    match path.strip_prefix(RELAY_PREFIX) {
+        Some(rest) => {
+            let id: usize = rest.split(['/', '?']).next()?.parse().ok()?;
+            table.lock().unwrap().urls.get(id).cloned()
+        }
+        None => Some(relay.url.clone()),
+    }
+}
+
+fn looks_like_playlist(url: &str, content_type: Option<&str>) -> bool {
+    content_type.is_some_and(|c| c.to_ascii_lowercase().contains("mpegurl"))
+        || url.split(['?', '#']).next().is_some_and(|p| p.to_ascii_lowercase().ends_with(".m3u8"))
+}
+
+/// URI (相対でも可) を絶対 URL にして、中継経由のパスにする
+fn to_relay_path(uri: &str, base: &url::Url, table: &mut UriTable) -> String {
+    let abs = base.join(uri).map(|u| u.to_string()).unwrap_or_else(|_| uri.to_string());
+    // プレイヤーが拡張子で種類を判断できるよう、元のファイル名をパスに残す
+    let name: String = abs
+        .split(['?', '#'])
+        .next()
+        .and_then(|p| p.rsplit('/').next())
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || "._-".contains(*c))
+        .take(80)
+        .collect();
+    let name = if name.is_empty() { "seg".to_string() } else { name };
+    format!("{RELAY_PREFIX}{}/{name}", table.id(abs))
+}
+
+/// HLS プレイリスト内の URI (セグメント行と URI="..." 属性) を、すべて中継経由に書き換える。
+/// 相対パスのままだとプレイヤーが中継サーバ基準で解決してしまい、取得できないため。
+fn rewrite_playlist(body: &str, base: &url::Url, table: &mut UriTable) -> (String, usize) {
+    let mut out = String::with_capacity(body.len());
+    let mut count = 0;
+    for line in body.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            out.push_str(line);
+        } else if t.starts_with('#') {
+            match line.find("URI=\"").map(|p| p + 5).and_then(|s| line[s..].find('"').map(|l| (s, s + l))) {
+                Some((s, e)) => {
+                    out.push_str(&line[..s]);
+                    out.push_str(&to_relay_path(&line[s..e], base, table));
+                    out.push_str(&line[e..]);
+                    count += 1;
+                }
+                None => out.push_str(line),
+            }
+        } else {
+            out.push_str(&to_relay_path(t, base, table));
+            count += 1;
+        }
+        out.push('\n');
+    }
+    (out, count)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_relay(
     mut stream: TcpStream,
     method: &str,
+    path: &str,
     range: Option<&str>,
     relay: &Relay,
+    table: &Mutex<UriTable>,
     agent: &ureq::Agent,
     logger: &Logger,
     id: usize,
 ) -> std::io::Result<()> {
     let method = if method == "HEAD" { "HEAD" } else { "GET" };
     let started = Instant::now();
+    let Some(target) = relay_target(path, relay, table) else {
+        logger.log(format!("conn#{id} -> 404 (unknown relay path)"));
+        stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+        return Ok(());
+    };
+    // プレイリストは書き換えるので丸ごと取る
+    let range = if looks_like_playlist(&target, None) { None } else { range };
     let mut attempt = 0;
     let resp = loop {
         attempt += 1;
-        let mut req = agent.request(method, &relay.url);
+        let mut req = agent.request(method, &target);
         for (k, v) in &relay.headers {
             req = req.set(k, v);
         }
@@ -346,6 +452,23 @@ fn handle_relay(
             return Ok(());
         }
     };
+
+    // HLS プレイリストなら中の URI を中継経由に書き換えて返す
+    let final_url = resp.get_url().to_string();
+    if method == "GET" && looks_like_playlist(&final_url, resp.header("content-type")) {
+        let mut body = String::new();
+        resp.into_reader().take(16 * 1024 * 1024).read_to_string(&mut body)?;
+        let base = url::Url::parse(&final_url).map_err(std::io::Error::other)?;
+        let (rewritten, n) = rewrite_playlist(&body, &base, &mut table.lock().unwrap());
+        logger.log(format!("conn#{id} playlist (attempt {attempt}): rewrote {n} uri(s), {} -> {} bytes", body.len(), rewritten.len()));
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+            rewritten.len()
+        );
+        stream.write_all(head.as_bytes())?;
+        stream.write_all(rewritten.as_bytes())?;
+        return Ok(());
+    }
 
     let mut head = format!("HTTP/1.1 {} {}\r\n", resp.status(), resp.status_text());
     for h in RELAY_HEADERS {

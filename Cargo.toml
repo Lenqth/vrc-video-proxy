@@ -18,6 +18,8 @@ toml = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # 動画を中継するための HTTPS クライアント (gzip は Range と相性が悪いので無効)
 ureq = { version = "2", default-features = false, features = ["tls"] }
+# HLS プレイリスト内の相対 URL の解決 (ureq の依存と同じもの)
+url = "2"
 
 [profile.release]
 opt-level = 3
